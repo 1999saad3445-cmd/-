@@ -1,0 +1,6 @@
+{
+  "name": "دەنگساز — دەنگ و نووسین",
+  "description": "ئەپێکی کوردیی سۆرانی بۆ گۆڕینی دەنگ بۆ نووسین و گۆڕینی نووسین بۆ دەنگ بە ٢٧ جۆری دەنگ و شێوازی دەربڕین.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

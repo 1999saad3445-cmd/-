@@ -1,0 +1,124 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile storing Google account metadata and bounded favorite voice IDs.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Verified Google account email address."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display name shown in the studio account menu."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional Google avatar URL (http/https or empty)."
+        },
+        "favoriteVoiceIds": {
+          "type": "array",
+          "description": "Bounded list of up to 27 favorite Dangsaz voice preset IDs."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["uid", "email", "displayName", "favoriteVoiceIds", "createdAt", "updatedAt"]
+    },
+    "HistoryEntry": {
+      "title": "HistoryEntry",
+      "description": "Immutable text-to-speech or speech-to-text conversion record owned by a single user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Document identifier for this history item."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["tts", "stt"],
+          "description": "Studio conversion mode."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "Spoken or transcribed text content."
+        },
+        "voiceId": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional Dangsaz voice preset ID used for TTS."
+        },
+        "voiceName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional Kurdish label of the selected voice."
+        },
+        "styleLabel": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional timbre and category descriptor."
+        },
+        "language": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "description": "Language code selected during conversion."
+        },
+        "durationSec": {
+          "type": "number",
+          "description": "Optional estimated or measured audio duration in seconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the record was saved."
+        }
+      },
+      "required": ["id", "ownerId", "mode", "text", "language", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Private profile and favorite voice preferences for each Google-authenticated user."
+    },
+    "/users/{userId}/history/{entryId}": {
+      "schema": { "$ref": "HistoryEntry" },
+      "description": "Per-user subcollection of immutable TTS and STT conversion history records."
+    }
+  }
+}

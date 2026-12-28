@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="دەنگساز">
+  <rect width="512" height="512" rx="112" fill="#0B1020"/>
+  <rect x="28" y="28" width="456" height="456" rx="88" fill="#151D30" stroke="#22C58B" stroke-opacity="0.22" stroke-width="6"/>
+  <rect x="118" y="206" width="46" height="100" rx="23" fill="#22C58B"/>
+  <rect x="196" y="118" width="46" height="276" rx="23" fill="#22C58B"/>
+  <rect x="274" y="160" width="46" height="192" rx="23" fill="#70A7FF"/>
+  <rect x="352" y="214" width="46" height="84" rx="23" fill="#22C58B" fill-opacity="0.78"/>
+</svg>
