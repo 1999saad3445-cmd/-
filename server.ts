@@ -14,6 +14,7 @@ import {
 } from './src/utils/studio';
 import {
   ensureWavBuffer,
+  extractGenerateContentAudio,
   extractInteractionAudio,
   parseRateLimitCooldownMs,
 } from './src/utils/wav';
@@ -185,6 +186,12 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
       message: 'کلیلی خزمەتگوزاری نەدۆزرایەوە یان دروست نییە. تکایە لە بەشی Settings > Secrets دڵنیابەرەوە.',
     };
   }
+  if (lower.includes('abort') || lower.includes('timeout') || lower.includes('timed out')) {
+    return {
+      status: 504,
+      message: 'کاتی چاوەڕوانکردن تەواو بوو. تکایە دەقێکی کورتتر تاقی بکەرەوە یان دووبارە هەوڵبدەرەوە.',
+    };
+  }
   if (lower.includes('per day') || lower.includes('daily')) {
     return {
       status: 429,
@@ -214,16 +221,47 @@ type TtsModelId =
   | 'gemini-3.8-flash-tts'
   | 'gemini-3.1-flash-tts-preview';
 
+interface TtsRoute {
+  transport: 'interactions' | 'generateContent';
+  model: TtsModelId;
+  key: string;
+}
+
 interface ModelCooldown {
   until: number;
   isDaily: boolean;
   message: string;
 }
 
-const modelCooldowns = new Map<TtsModelId, ModelCooldown>();
+interface CachedTtsResult {
+  wavBuffer: Buffer;
+  mimeType: string;
+  modelUsed: TtsModelId;
+  usedFallback: boolean;
+  createdAt: number;
+}
 
-async function synthesizeWithRest(params: {
-  model: TtsModelId;
+const modelCooldowns = new Map<string, ModelCooldown>();
+const MAX_CACHED_TTS_RESULTS = 40;
+const TTS_RESULT_TTL_MS = 30 * 60 * 1000;
+const ttsResultCache = new Map<string, CachedTtsResult>();
+
+function pruneTtsResultCache() {
+  const now = Date.now();
+  for (const [k, v] of ttsResultCache.entries()) {
+    if (now - v.createdAt > TTS_RESULT_TTL_MS) ttsResultCache.delete(k);
+  }
+  while (ttsResultCache.size > MAX_CACHED_TTS_RESULTS) {
+    const oldest = ttsResultCache.keys().next().value;
+    if (!oldest) break;
+    ttsResultCache.delete(oldest);
+  }
+}
+
+const TTS_REQUEST_TIMEOUT_MS = 40000;
+
+async function synthesizeWithRoute(params: {
+  route: TtsRoute;
   text: string;
   style: string;
   speechEntry: { voice: string; language?: string };
@@ -233,48 +271,79 @@ async function synthesizeWithRest(params: {
     throw new Error('api_key_invalid: GEMINI_API_KEY is not configured');
   }
 
-  // gemini-3.1-flash-tts-preview rejects speech_metadata annotations, so send plain text.
-  const inputPayload =
-    params.model === 'gemini-3.1-flash-tts-preview'
-      ? params.text
-      : [
-          {
-            type: 'text',
-            text: params.text,
-            annotations: [
-              {
-                type: 'speech_metadata',
-                style: params.style,
-              },
-            ],
-          },
-        ];
-
-  // Zero-retry direct REST call with a 12s hard timeout so exhausted models fail in ~100ms
-  // instead of hanging 30+ seconds inside SDK exponential backoff retries.
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 12000);
+  const timeoutId = setTimeout(() => controller.abort(), TTS_REQUEST_TIMEOUT_MS);
   let res: globalThis.Response;
+
   try {
-    res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey,
-        'User-Agent': 'aistudio-build',
-      },
-      body: JSON.stringify({
-        model: params.model,
-        input: inputPayload,
-        response_format: { type: 'audio' },
-        generation_config: {
-          speech_config: [params.speechEntry],
+    if (params.route.transport === 'generateContent') {
+      res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${params.route.model}:generateContent`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+            'User-Agent': 'aistudio-build',
+          },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: params.text }] }],
+            generationConfig: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: params.speechEntry.voice },
+                },
+              },
+            },
+          }),
+          signal: controller.signal,
+        }
+      );
+    } else {
+      // gemini-3.1-flash-tts-preview rejects speech_metadata annotations, so send plain text.
+      const inputPayload =
+        params.route.model === 'gemini-3.1-flash-tts-preview'
+          ? params.text
+          : [
+              {
+                type: 'text',
+                text: params.text,
+                annotations: [
+                  {
+                    type: 'speech_metadata',
+                    style: params.style,
+                  },
+                ],
+              },
+            ];
+
+      res = await fetch('https://generativelanguage.googleapis.com/v1beta/interactions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+          'User-Agent': 'aistudio-build',
         },
-        stream: false,
-        store: false,
-      }),
-      signal: controller.signal,
-    });
+        body: JSON.stringify({
+          model: params.route.model,
+          input: inputPayload,
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [params.speechEntry],
+          },
+          stream: false,
+          store: false,
+        }),
+        signal: controller.signal,
+      });
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (controller.signal.aborted || msg.toLowerCase().includes('abort')) {
+      throw new Error('request_timeout: TTS generation exceeded 40s limit');
+    }
+    throw err;
   } finally {
     clearTimeout(timeoutId);
   }
@@ -292,7 +361,7 @@ async function synthesizeWithRest(params: {
     const msg = typeof errObj?.message === 'string' ? errObj.message : rawText.slice(0, 300);
     if (res.status === 429) {
       const { isDaily, cooldownMs } = parseRateLimitCooldownMs(msg);
-      modelCooldowns.set(params.model, {
+      modelCooldowns.set(params.route.key, {
         until: Date.now() + cooldownMs,
         isDaily,
         message: msg,
@@ -303,9 +372,19 @@ async function synthesizeWithRest(params: {
     throw err;
   }
 
+  if (params.route.transport === 'generateContent') {
+    const extracted = extractGenerateContentAudio(parsed);
+    if (!extracted) {
+      throw new Error(`No audio data returned by ${params.route.key}`);
+    }
+    const rawBuffer = Buffer.from(extracted.data, 'base64');
+    const wavBuffer = ensureWavBuffer(rawBuffer, extracted.sampleRate, 1, 16);
+    return { wavBuffer, mimeType: 'audio/wav' };
+  }
+
   const extracted = extractInteractionAudio(parsed);
   if (!extracted) {
-    throw new Error(`No audio data returned by ${params.model}`);
+    throw new Error(`No audio data returned by ${params.route.key}`);
   }
 
   // Ensure every response is wrapped in a standard playable RIFF WAV header (24kHz mono 16-bit PCM).
@@ -384,18 +463,45 @@ async function createServer() {
     const fullStyle = `${styleDirective}${languageInstruction}`.trim();
     const cleanText = text.trim();
 
-    const candidateOrder: TtsModelId[] = wantsExpressive
-      ? ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts', 'gemini-3.1-flash-tts-preview']
-      : ['gemini-3.8-flash-lite-tts', 'gemini-3.1-flash-tts-preview', 'gemini-3.8-flash-tts'];
-    const preferredModel = candidateOrder[0];
+    // Serve repeated identical requests from short-lived server cache to respond in ~10ms and save API quota.
+    const cacheKey = crypto
+      .createHash('sha256')
+      .update(`${voice.id}|${speed}|${language}|${wantsExpressive}|${customStyle}|${cleanText}`)
+      .digest('hex');
+    pruneTtsResultCache();
+    const cached = ttsResultCache.get(cacheKey);
+    if (cached) {
+      const downloadId = storeAudioForDownload(cached.wavBuffer, cached.mimeType, `dangsaz-${voice.id}.wav`);
+      res.json({
+        audioBase64: cached.wavBuffer.toString('base64'),
+        mimeType: cached.mimeType,
+        downloadUrl: `/api/tts/file/${downloadId}`,
+        modelUsed: cached.modelUsed,
+        usedFallback: cached.usedFallback,
+        voiceId: voice.id,
+        voiceName: voice.name,
+        geminiVoice: voice.geminiVoice,
+      });
+      return;
+    }
+
+    const r38Lite: TtsRoute = { transport: 'interactions', model: 'gemini-3.8-flash-lite-tts', key: 'interactions:3.8-lite' };
+    const r38Flash: TtsRoute = { transport: 'interactions', model: 'gemini-3.8-flash-tts', key: 'interactions:3.8-flash' };
+    const r31Int: TtsRoute = { transport: 'interactions', model: 'gemini-3.1-flash-tts-preview', key: 'interactions:3.1-flash' };
+    const r31Gen: TtsRoute = { transport: 'generateContent', model: 'gemini-3.1-flash-tts-preview', key: 'generateContent:3.1-flash' };
+
+    const candidateRoutes: TtsRoute[] = wantsExpressive
+      ? [r38Flash, r38Lite, r31Int, r31Gen]
+      : [r38Lite, r31Int, r31Gen, r38Flash];
+    const preferredKey = candidateRoutes[0].key;
 
     const now = Date.now();
-    const activeCandidates = candidateOrder.filter((m) => {
-      const cd = modelCooldowns.get(m);
+    const activeRoutes = candidateRoutes.filter((r) => {
+      const cd = modelCooldowns.get(r.key);
       return !cd || cd.until <= now;
     });
 
-    if (activeCandidates.length === 0) {
+    if (activeRoutes.length === 0) {
       const anyDaily = Array.from(modelCooldowns.values()).some((cd) => cd.isDaily);
       res.status(429).json({
         error: anyDaily
@@ -406,13 +512,22 @@ async function createServer() {
     }
 
     let lastErr: unknown = null;
-    for (const model of activeCandidates) {
+    for (const route of activeRoutes) {
       try {
-        const { wavBuffer, mimeType } = await synthesizeWithRest({
-          model,
+        const { wavBuffer, mimeType } = await synthesizeWithRoute({
+          route,
           text: cleanText,
           style: fullStyle,
           speechEntry,
+        });
+
+        const usedFallback = route.key !== preferredKey;
+        ttsResultCache.set(cacheKey, {
+          wavBuffer,
+          mimeType,
+          modelUsed: route.model,
+          usedFallback,
+          createdAt: Date.now(),
         });
 
         const safeFileBase = `dangsaz-${voice.id}`;
@@ -422,8 +537,8 @@ async function createServer() {
           audioBase64: wavBuffer.toString('base64'),
           mimeType,
           downloadUrl: `/api/tts/file/${downloadId}`,
-          modelUsed: model,
-          usedFallback: model !== preferredModel,
+          modelUsed: route.model,
+          usedFallback,
           voiceId: voice.id,
           voiceName: voice.name,
           geminiVoice: voice.geminiVoice,
@@ -433,7 +548,7 @@ async function createServer() {
         lastErr = err;
         const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
         const status = (err as { status?: number })?.status;
-        // Stop immediately on invalid API key (401/403); otherwise try the next healthy TTS model.
+        // Stop immediately on invalid API key (401/403); otherwise try the next healthy route.
         if (status === 401 || status === 403 || msg.includes('api_key_invalid')) {
           break;
         }

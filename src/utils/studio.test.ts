@@ -16,6 +16,7 @@ import {
 } from './studio';
 import {
   ensureWavBuffer,
+  extractGenerateContentAudio,
   extractInteractionAudio,
   parseRateLimitCooldownMs,
 } from './wav';
@@ -176,4 +177,29 @@ test('parseRateLimitCooldownMs distinguishes daily free-tier limits from per-min
   const rpm = parseRateLimitCooldownMs('Too many requests. Please retry in 15s.');
   assert.equal(rpm.isDaily, false);
   assert.equal(rpm.cooldownMs, 15_000);
+});
+
+test('extractGenerateContentAudio parses inlineData PCM and sample rate', () => {
+  const parsed = extractGenerateContentAudio({
+    candidates: [
+      {
+        content: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: 'audio/l16; rate=24000; channels=1',
+                data: 'AAAA//8=',
+              },
+            },
+          ],
+        },
+      },
+    ],
+  });
+  assert.deepEqual(parsed, {
+    data: 'AAAA//8=',
+    mimeType: 'audio/l16; rate=24000; channels=1',
+    sampleRate: 24000,
+  });
+  assert.equal(extractGenerateContentAudio({ candidates: [{ finishReason: 'OTHER' }] }), null);
 });

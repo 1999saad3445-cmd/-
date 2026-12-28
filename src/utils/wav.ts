@@ -77,6 +77,30 @@ export function extractInteractionAudio(payload: unknown): { data: string; mimeT
   return null;
 }
 
+export function extractGenerateContentAudio(payload: unknown): { data: string; mimeType: string; sampleRate: number } | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const obj = payload as Record<string, unknown>;
+  const candidates = obj.candidates;
+  if (!Array.isArray(candidates)) return null;
+
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== 'object') continue;
+    const content = (cand as Record<string, unknown>).content as Record<string, unknown> | undefined;
+    if (!content || !Array.isArray(content.parts)) continue;
+    for (const part of content.parts) {
+      if (!part || typeof part !== 'object') continue;
+      const inlineData = (part as Record<string, unknown>).inlineData as Record<string, unknown> | undefined;
+      if (inlineData && typeof inlineData.data === 'string' && inlineData.data.length > 0) {
+        const mimeType = typeof inlineData.mimeType === 'string' ? inlineData.mimeType : 'audio/l16';
+        const rateMatch = mimeType.match(/rate=(\d+)/i);
+        const sampleRate = rateMatch ? Math.max(8000, Math.min(48000, Number(rateMatch[1]))) : 24000;
+        return { data: inlineData.data, mimeType, sampleRate };
+      }
+    }
+  }
+  return null;
+}
+
 export function parseRateLimitCooldownMs(message: string): { isDaily: boolean; cooldownMs: number } {
   const lower = message.toLowerCase();
   const isDaily = lower.includes('per day') || lower.includes('daily') || /\d+h/.test(lower);
