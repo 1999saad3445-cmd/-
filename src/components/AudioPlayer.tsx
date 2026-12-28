@@ -189,18 +189,22 @@ export function AudioPlayer({
               <span className="font-mono text-[11px]">
                 {modelUsed === 'gemini-3.8-flash-tts'
                   ? 'Expressive WAV'
-                  : modelUsed === 'gemini-3.1-flash-tts-preview'
+                  : modelUsed === 'gemini-4-live' ||
+                      modelUsed === 'gemini-2.5-flash-native-audio-latest' ||
+                      modelUsed === 'gemini-3.1-flash-tts-preview'
                     ? 'HD WAV'
                     : 'Fast WAV'}
               </span>
             </>
           )}
-          {usedFallback && (
-            <>
-              <span aria-hidden="true">·</span>
-              <span className="text-[11px] text-[#70A7FF]">بە مۆدێلی خێرا دروستکرا</span>
-            </>
-          )}
+          {usedFallback &&
+            modelUsed !== 'gemini-4-live' &&
+            modelUsed !== 'gemini-2.5-flash-native-audio-latest' && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-[11px] text-[#70A7FF]">بە مۆدێلی جێگرەوە دروستکرا</span>
+              </>
+            )}
         </div>
         <span className="font-mono tabular-nums text-[#F4F7FB]" dir="ltr">
           {formatDuration(currentTime)} / {formatDuration(duration)}

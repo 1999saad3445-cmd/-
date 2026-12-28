@@ -4,7 +4,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
 import { VOICE_PRESETS, type SpeedOptionValue } from './src/data/voices';
 import {
   buildStyleDirective,
@@ -219,10 +219,12 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
 type TtsModelId =
   | 'gemini-3.8-flash-lite-tts'
   | 'gemini-3.8-flash-tts'
-  | 'gemini-3.1-flash-tts-preview';
+  | 'gemini-3.1-flash-tts-preview'
+  | 'gemini-4-live'
+  | 'gemini-2.5-flash-native-audio-latest';
 
 interface TtsRoute {
-  transport: 'interactions' | 'generateContent';
+  transport: 'interactions' | 'generateContent' | 'live';
   model: TtsModelId;
   key: string;
 }
@@ -260,12 +262,143 @@ function pruneTtsResultCache() {
 
 const TTS_REQUEST_TIMEOUT_MS = 40000;
 
+async function synthesizeWithLive(params: {
+  model: 'gemini-4-live' | 'gemini-2.5-flash-native-audio-latest';
+  text: string;
+  style: string;
+  voiceName: string;
+}): Promise<{ wavBuffer: Buffer; mimeType: string }> {
+  if (!process.env.GEMINI_API_KEY) {
+    throw new Error('api_key_invalid: GEMINI_API_KEY is not configured');
+  }
+
+  const chunks: Buffer[] = [];
+  let finished = false;
+  const sessionRef: { current: { close: () => void } | null } = { current: null };
+
+  const systemInstruction = [
+    'You are a verbatim text-to-speech voice actor.',
+    `Performance style and pace: ${params.style}.`,
+    'Read ONLY the exact text the user sends aloud, word for word, in its exact script and language.',
+    'Do NOT answer questions, do NOT greet, do NOT comment, do NOT translate, and do NOT add any extra words before or after the text.',
+  ].join(' ');
+
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!finished) {
+          finished = true;
+          reject(new Error('request_timeout: Live TTS generation exceeded 45s limit'));
+        }
+      }, 45000);
+
+      audioAi.live
+        .connect({
+          model: params.model,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: params.voiceName },
+              },
+            },
+            systemInstruction,
+          },
+          callbacks: {
+            onmessage: (message: LiveServerMessage) => {
+              const sc = message.serverContent;
+              for (const part of sc?.modelTurn?.parts ?? []) {
+                if (part?.inlineData?.data) {
+                  chunks.push(Buffer.from(part.inlineData.data, 'base64'));
+                }
+              }
+              if (sc?.turnComplete && !finished) {
+                finished = true;
+                clearTimeout(timer);
+                resolve();
+              }
+            },
+            onerror: (event: ErrorEvent) => {
+              if (!finished) {
+                finished = true;
+                clearTimeout(timer);
+                reject(new Error(event?.message || `Live WS error on ${params.model}`));
+              }
+            },
+            onclose: (event: CloseEvent) => {
+              if (!finished) {
+                finished = true;
+                clearTimeout(timer);
+                if (chunks.length > 0) {
+                  resolve();
+                } else {
+                  reject(
+                    new Error(
+                      `Live WS closed (${event?.code ?? 'unknown'}): ${event?.reason || 'no audio returned'}`
+                    )
+                  );
+                }
+              }
+            },
+          },
+        })
+        .then((connected) => {
+          sessionRef.current = connected;
+          if (finished) {
+            try {
+              connected.close();
+            } catch {
+              // ignore close errors
+            }
+            return;
+          }
+          connected.sendClientContent({
+            turns: [{ role: 'user', parts: [{ text: params.text }] }],
+            turnComplete: true,
+          });
+        })
+        .catch((err) => {
+          if (!finished) {
+            finished = true;
+            clearTimeout(timer);
+            reject(err);
+          }
+        });
+    });
+  } finally {
+    try {
+      sessionRef.current?.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+
+  const pcm = Buffer.concat(chunks);
+  if (pcm.length === 0) {
+    throw new Error(`No audio chunks returned by ${params.model}`);
+  }
+  const wavBuffer = ensureWavBuffer(pcm, 24000, 1, 16);
+  return { wavBuffer, mimeType: 'audio/wav' };
+}
+
 async function synthesizeWithRoute(params: {
   route: TtsRoute;
   text: string;
   style: string;
   speechEntry: { voice: string; language?: string };
 }): Promise<{ wavBuffer: Buffer; mimeType: string }> {
+  if (params.route.transport === 'live') {
+    return synthesizeWithLive({
+      model:
+        params.route.model === 'gemini-2.5-flash-native-audio-latest'
+          ? 'gemini-2.5-flash-native-audio-latest'
+          : 'gemini-4-live',
+      text: params.text,
+      style: params.style,
+      voiceName: params.speechEntry.voice,
+    });
+  }
+
   const apiKey = process.env.GEMINI_API_KEY || '';
   if (!apiKey) {
     throw new Error('api_key_invalid: GEMINI_API_KEY is not configured');
@@ -487,12 +620,16 @@ async function createServer() {
 
     const r38Lite: TtsRoute = { transport: 'interactions', model: 'gemini-3.8-flash-lite-tts', key: 'interactions:3.8-lite' };
     const r38Flash: TtsRoute = { transport: 'interactions', model: 'gemini-3.8-flash-tts', key: 'interactions:3.8-flash' };
+    const rLive4: TtsRoute = { transport: 'live', model: 'gemini-4-live', key: 'live:gemini-4-live' };
+    const rLive25: TtsRoute = { transport: 'live', model: 'gemini-2.5-flash-native-audio-latest', key: 'live:gemini-2.5-native' };
     const r31Int: TtsRoute = { transport: 'interactions', model: 'gemini-3.1-flash-tts-preview', key: 'interactions:3.1-flash' };
     const r31Gen: TtsRoute = { transport: 'generateContent', model: 'gemini-3.1-flash-tts-preview', key: 'generateContent:3.1-flash' };
 
+    // Order places high-quota real-time Live audio engines immediately after 3.8 TTS so the app works
+    // seamlessly even when Free Tier daily TTS quotas are exhausted.
     const candidateRoutes: TtsRoute[] = wantsExpressive
-      ? [r38Flash, r38Lite, r31Int, r31Gen]
-      : [r38Lite, r31Int, r31Gen, r38Flash];
+      ? [r38Flash, rLive4, rLive25, r38Lite, r31Int, r31Gen]
+      : [r38Lite, rLive4, rLive25, r31Int, r31Gen, r38Flash];
     const preferredKey = candidateRoutes[0].key;
 
     const now = Date.now();
